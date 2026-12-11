@@ -1,11 +1,11 @@
 {
   "name": "@local/dsh-plugin-bind-workspace-model",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Bind a default provider, model, and reasoning effort to a Workspace so new Sessions in it start on that model.",
   "engines": {
-    "dsh": "^0.2.2-rc.1"
+    "dsh": "^0.2.2-rc.1 || ^0.3.0-alpha.1"
   },
   "exports": {
     ".": "./index.js",
