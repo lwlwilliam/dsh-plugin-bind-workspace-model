@@ -18,6 +18,17 @@ window.__ModuleLoader__.load({
     /** provider 排序：DeepSeek 账号、DeepSeek、其余保持目录顺序。 */
     const PROVIDER_ORDER = { 'deepseek-account': 0, deepseek: 1 }
 
+    /**
+     * 查询/写入工作区绑定的标识。0.4 起一个目录可被多个工作区共用，
+     * 因此优先用工作区 id；旧版目标没有 id 时回退到目录路径。
+     */
+    function workspaceQuery(target) {
+      const workspaceId = typeof target?.workspaceId === 'string' ? target.workspaceId.trim() : ''
+      if (workspaceId !== '') return `workspaceId=${encodeURIComponent(workspaceId)}`
+      const path = typeof target?.path === 'string' ? target.path : ''
+      return `path=${encodeURIComponent(path)}`
+    }
+
     // ---------------------------------------------------------------------
     // 本地化文案。扁平键，所有可见字符串都经过 `t`。
     // ---------------------------------------------------------------------
@@ -405,7 +416,7 @@ window.__ModuleLoader__.load({
         setQuery('')
         setPending(false)
         setActiveIndex(0)
-        fetch(`${ROUTE_STATE}?path=${encodeURIComponent(target.path)}`, {
+        fetch(`${ROUTE_STATE}?${workspaceQuery(target)}`, {
           method: 'GET',
           credentials: 'same-origin',
           signal: controller.signal,
@@ -426,7 +437,7 @@ window.__ModuleLoader__.load({
         return () => {
           controller.abort()
         }
-      }, [open, target === null ? '' : target.path, t])
+      }, [open, target === null ? '' : target.path, target === null ? '' : target.workspaceId, t])
 
       const data = state.data
       // 搜索同时匹配“提供商名称”和“模型名称”：
@@ -521,7 +532,11 @@ window.__ModuleLoader__.load({
               method: 'POST',
               credentials: 'same-origin',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ path: target.path, selection }),
+              body: JSON.stringify({
+                workspaceId: typeof target.workspaceId === 'string' ? target.workspaceId : '',
+                path: target.path,
+                selection,
+              }),
             })
             const body = await response.json().catch(() => null)
             if (!response.ok || body === null || body.ok !== true) {
@@ -969,11 +984,13 @@ window.__ModuleLoader__.load({
               target: 'workspace',
               order: 150,
               resolve: async (target, signal) => {
-                if (target === null || typeof target.path !== 'string' || target.path === '') return []
+                const workspaceId = typeof target?.workspaceId === 'string' ? target.workspaceId.trim() : ''
+                const path = typeof target?.path === 'string' ? target.path : ''
+                if (target === null || (workspaceId === '' && path === '')) return []
                 let label = translate('menu.choose')
                 try {
                   const response = await fetch(
-                    `${ROUTE_STATE}?path=${encodeURIComponent(target.path)}&catalog=0`,
+                    `${ROUTE_STATE}?${workspaceQuery(target)}&catalog=0`,
                     { method: 'GET', credentials: 'same-origin', signal },
                   )
                   const body = await response.json().catch(() => null)

@@ -11,6 +11,9 @@
 包名：`@local/dsh-plugin-bind-workspace-model`。`@local/` 是本地占位 scope（不发布到 npm
 registry），安装走下面的 Release `.tgz` 或 GitHub 仓库两种方式。
 
+支持的 DSH 版本见 `package.json` 的 `engines.dsh`：0.2.2-rc.1 起的 0.2.x、0.3.x，以及
+`0.4.0-alpha.1` 起的 0.4.x。
+
 ## 使用
 
 1. 按下面任一方式安装并启用；**刷新一次 Web GUI 页面**（新的浏览器端 bundle 在下次页面加载时生效）。
@@ -27,7 +30,10 @@ registry），安装走下面的 Release `.tgz` 或 GitHub 仓库两种方式。
 - **清空绑定**：在工作区菜单里清空默认模型后，之后新建的会话恢复使用全局默认模型；已经打开的
   空白会话不会被强制改回。
 - **删除/重建工作区**：删除工作区后，它的默认模型不再生效，并在下一次保存绑定或清空时从数据文件里
-  清理掉；重新创建同一个目录的工作区会被当作新工作区，需要重新选一次默认模型。
+  清理掉；重新创建的工作区（即使目录相同）会被当作新工作区，需要重新选一次默认模型。
+- **0.4 的工作区与环境**：绑定按**工作区 id** 保存。多个工作区共用同一个主目录时各自互不影响；
+  一个工作区的环境包含多个目录时，属于它的会话在这些目录里都使用该工作区的默认模型；不属于任何
+  工作区的会话不会套用工作区默认模型（即使它的目录与某个工作区相同）。
 - **候选列表**来自当前挂载的 provider 与模型目录；某个 provider 无法列出模型时会在目录里单独
   标为失败，不影响其它 provider。
 
@@ -102,8 +108,8 @@ Plugins 页面的安装框。代价是每次安装/升级都走 git 拉取，版
 ## 数据保存在哪
 
 - 绑定数据由 Host 半保存在 `$DSH_HOME/workspace-default-model/bindings.json`，是一个很小的
-  JSON 文件。每条记录按**工作区 id** 保存（同时记录规范化路径，便于迁移）；未注册的目录退化为
-  按路径保存（`$DSH_HOME` 由 Host 决定，默认通常是 `~/.dsh`）。
+  JSON 文件。每条记录按**工作区 id** 保存（同时记录工作区默认环境的主目录，便于迁移与展示）；
+  未注册的目录退化为按路径保存（`$DSH_HOME` 由 Host 决定，默认通常是 `~/.dsh`）。
 - 旧版本（按路径保存）的数据在首次读取时会自动迁移到工作区 id，无需手工处理。
 - 删除这个文件等于清空**所有**工作区的默认模型绑定（之后新建会话都回到全局默认）。
 - **卸载插件不会删除这个文件**；如需彻底清理，卸载后手动删除该文件（或整个
@@ -114,6 +120,8 @@ Plugins 页面的安装框。代价是每次安装/升级都走 git 拉取，版
 - 绑定在**会话创建时**应用；复用旧空白会话作为“新会话”时也会重新套用工作区默认值；有对话历史
   的会话不会被追溯修改（空白会话的同步规则见上面的“保存时同步空白会话”）。
 - 只对普通顶层会话生效，智能体团队/子代理等派生会话不使用工作区默认值。
+- 在 DSH 0.4 上，只有归属于某个工作区的会话才使用该工作区的默认模型；未归属会话和旧版一样也
+  不会按目录猜测归属。
 - 会话内切换模型或推理强度会同步为工作区默认值；已经打开的其它会话不会被追溯修改。
 - “默认模型”列表里的候选来自**当前挂载的 provider 与模型目录**（不检查凭据）；运行中增删
   provider / 模型后列表随之变化；无法列出模型的 provider 会作为目录里的失败项单独标出，不影响
@@ -129,6 +137,7 @@ Plugins 页面的安装框。代价是每次安装/升级都走 git 拉取，版
 node --check index.js
 node --check client.js
 node test/host-smoke.mjs
+node test/host-0.4-smoke.mjs
 node test/client-smoke.mjs
 ```
 
@@ -184,11 +193,17 @@ not-yet-started sessions of that workspace), the model catalog reflects currentl
 (a provider that cannot list models is reported as a catalog failure), and storage is a single small
 JSON file on the Host.
 
+This build supports DSH `^0.4.0-alpha.1` as well as the earlier ranges in `engines.dsh`. On 0.4
+bindings are keyed by Workspace id: Workspaces sharing a directory keep independent defaults, member
+sessions follow their Workspace across all folders of its environment, and sessions that belong to no
+Workspace never inherit a directory default.
+
 Development:
 
 ```bash
 node --check index.js && node --check client.js
 node test/host-smoke.mjs
+node test/host-0.4-smoke.mjs
 node test/client-smoke.mjs
 dsh plugin --profile web add /abs/path/to/repo   # install the local checkout
 ```

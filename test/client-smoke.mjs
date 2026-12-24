@@ -476,10 +476,24 @@ console.log('ok 5 - dialog renders the modal tree and aligns keyboard highlight 
 }
 console.log('ok 6 - search matches provider names and model names')
 
-/* 7. 空 target 时不提供动作（防御式）。 */
+/* 7. 只有 workspaceId 或只有 path 都能工作；两者都没有时拒绝。 */
 assert.deepEqual(await menu.resolve(null, new AbortController().signal), [])
-assert.deepEqual(await menu.resolve({ workspaceId: 'ws-1', displayTitle: 'Demo' }, new AbortController().signal), [])
-console.log('ok 7 - menu declines malformed targets')
+assert.deepEqual(await menu.resolve({ displayTitle: 'Demo' }, new AbortController().signal), [])
+const idOnly = await menu.resolve({ workspaceId: 'ws-1', displayTitle: 'Demo' }, new AbortController().signal)
+assert.equal(idOnly.length, 1, 'a target carrying only a workspace id resolves')
+const pathOnly = await menu.resolve({ displayTitle: 'Demo', path: '/work/demo' }, new AbortController().signal)
+assert.equal(pathOnly.length, 1, 'a legacy target carrying only a path resolves')
+assert.ok(
+  fetchCalls.some((call) => call.url.includes('state?workspaceId=ws-1&catalog=0')),
+  'the menu queries by workspace id when it is present',
+)
+assert.ok(
+  fetchCalls.some((call) =>
+    call.url.includes(`state?path=${encodeURIComponent('/work/demo')}&catalog=0`),
+  ),
+  'the menu falls back to path when the target has no workspace id',
+)
+console.log('ok 7 - menu identifies the workspace by id, falling back to path for legacy targets')
 
 /* 8. 在推理强度子菜单里点 Max 时，保存请求必须携带 reasoningEffort。 */
 {
@@ -505,6 +519,7 @@ console.log('ok 7 - menu declines malformed targets')
   assert.deepEqual(
     writes.at(-1).json,
     {
+      workspaceId: 'ws-1',
       path: '/work/demo',
       selection: { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' },
     },

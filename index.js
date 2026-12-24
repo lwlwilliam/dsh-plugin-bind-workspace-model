@@ -17,8 +17,8 @@
  * `ctx.get('...')` 按名字取得并做防御式校验。
  *
  * 路由（全部经过宿主连接层的身份校验，仅属主浏览器可达）：
- *   GET  /api/dsh-plugin-bind-workspace-model/state?path=<abs dir>
- *   POST /api/dsh-plugin-bind-workspace-model/binding  { path, selection|null }
+ *   GET  /api/dsh-plugin-bind-workspace-model/state?workspaceId=<id> （或旧版 ?path=<abs dir>）
+ *   POST /api/dsh-plugin-bind-workspace-model/binding  { workspaceId?, path?, selection|null }
  *
  * @module @local/dsh-plugin-bind-workspace-model
  */
@@ -146,8 +146,9 @@ function createRuntime(ctx, config) {
     const text = [
       '这是 DeepSeek Harness 插件 @local/dsh-plugin-bind-workspace-model 的数据目录。',
       '',
-      `bindings.json 按工作区保存默认模型选择：provider、model、可选 reasoningEffort。`,
-      '工作区被删除后，它的绑定会在下一次写入时清理；重新创建同一目录的工作区需要重新选一次默认模型。',
+      `bindings.json 按工作区 id 保存默认模型选择：provider、model、可选 reasoningEffort。`,
+      '共享同一目录的多个工作区各自保存默认模型，互不影响。',
+      '工作区被删除后，它的绑定会在下一次写入时清理；重新创建的工作区（即使目录相同）需要重新选一次默认模型。',
       '删除 bindings.json 等于清空所有工作区的默认模型；之后新建的会话回到全局默认模型。',
       '卸载插件不会删除本目录，如需彻底清理请手动删除。',
       '',
@@ -211,7 +212,7 @@ function createRuntime(ctx, config) {
       // v1：键是规范化绝对路径，迁移到当前注册工作区的 id。
       if (!isAbsolute(key)) continue
       const workspace = await resolveWorkspace(key)
-      const path = workspace?.path ?? resolvePath(key)
+      const path = workspaceDirectory(workspace) ?? resolvePath(key)
       map.set(bindingKey(workspace, path), bindingRecord(path, selection))
     }
     return map
@@ -282,14 +283,21 @@ function createRuntime(ctx, config) {
     }
     const next = new Map()
     for (const [key, record] of map) {
+      const selection = normalizeSelection(record)
       if (key.startsWith('path:')) {
         const path = recordPath(record)
-        if (path === null) continue
+        if (path === null || selection === null) continue
         const workspace = await resolveWorkspace(path)
-        next.set(bindingKey(workspace, workspace?.path ?? path), record)
+        const directory = workspaceDirectory(workspace) ?? path
+        // 0.4+ 一个目录可被多个工作区共用：resolveByPath 取注册表顺序中的第一个。
+        next.set(bindingKey(workspace, directory), bindingRecord(directory, selection))
         continue
       }
-      if (ids.has(key)) next.set(key, record)
+      if (!ids.has(key)) continue
+      // 工作区改过主目录后，同步记录里的路径；键（工作区 id）保持不变。
+      const workspace = await resolveWorkspaceById(key)
+      const directory = workspaceDirectory(workspace)
+      next.set(key, directory !== null && selection !== null ? bindingRecord(directory, selection) : record)
     }
     return next
   }
@@ -339,19 +347,220 @@ function createRuntime(ctx, config) {
   }
 
   /**
+   * 按工作区 id 取工作区。0.4 起一个目录不再唯一确定工作区，界面传回的是 id。
+   * @param {string} id - 工作区 id。
+   * @returns {object|undefined}
+   */
+  function resolveWorkspaceById(id) {
+    if (typeof id !== 'string' || id.trim() === '') return undefined
+    const registry = ctx.get('workspaceRegistry')
+    if (registry === undefined) return undefined
+    if (typeof registry.get === 'function') {
+      try {
+        const workspace = registry.get(id)
+        if (workspace !== null && typeof workspace === 'object') return workspace
+      } catch (error) {
+        report('workspace-get', error)
+      }
+    }
+    if (typeof registry.list === 'function') {
+      try {
+        const workspaces = registry.list()
+        const found = (Array.isArray(workspaces) ? workspaces : []).find(
+          (workspace) => String(workspace?.id ?? '') === id,
+        )
+        if (found !== undefined) return found
+      } catch (error) {
+        report('workspace-list', error)
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * 工作区默认环境的主目录。0.4 起 `Workspace.path` 被移除，主目录来自
+   * `registry.environments.mainDirectory(workspace.defaultEnvironmentId)`；
+   * 更早的版本仍直接暴露 `workspace.path`。
+   * @param {object|undefined} workspace - 工作区。
+   * @returns {string|null}
+   */
+  function workspaceDirectory(workspace) {
+    if (workspace === null || workspace === undefined) return null
+    if (typeof workspace.path === 'string' && isAbsolute(workspace.path)) return workspace.path
+    const registry = ctx.get('workspaceRegistry')
+    const environments = registry?.environments
+    const environmentId = workspace.defaultEnvironmentId
+    if (
+      environments !== undefined &&
+      typeof environments?.mainDirectory === 'function' &&
+      typeof environmentId === 'string' &&
+      environmentId !== ''
+    ) {
+      try {
+        const directory = environments.mainDirectory(environmentId)
+        if (typeof directory === 'string' && isAbsolute(directory)) return directory
+      } catch (error) {
+        report('workspace-directory', error)
+      }
+    }
+    return null
+  }
+
+  /** 注册表是否按会话归属记账（0.4+）。 */
+  function hasSessionOwnership() {
+    const registry = ctx.get('workspaceRegistry')
+    return registry !== undefined && typeof registry?.resolveBySession === 'function'
+  }
+
+  /** 会话 id。 */
+  function sessionIdOf(session) {
+    if (typeof session?.id === 'string' && session.id !== '') return session.id
+    const headerId = session?.header?.id
+    return typeof headerId === 'string' ? headerId : ''
+  }
+
+  /**
+   * 会话所属的工作区。0.4 起成员归属不再取决于会话目录：用注册表的
+   * `resolveBySession` 查询；更早的版本回退到按会话目录解析。
+   * @param {object} session - 会话。
+   * @returns {Promise<object|undefined>}
+   */
+  async function workspaceForSession(session) {
+    const registry = ctx.get('workspaceRegistry')
+    if (hasSessionOwnership()) {
+      const sessionId = sessionIdOf(session)
+      if (sessionId === '') return undefined
+      try {
+        const workspace = registry.resolveBySession(sessionId)
+        return workspace !== null && typeof workspace === 'object' ? workspace : undefined
+      } catch (error) {
+        report('workspace-session', error)
+        return undefined
+      }
+    }
+    const cwd = session?.header?.cwd
+    if (typeof cwd !== 'string' || cwd === '') return undefined
+    return resolveWorkspace(cwd)
+  }
+
+  /**
+   * 一个已注册工作区的绑定上下文。
+   * @param {object} workspace - 工作区。
+   * @returns {Promise<{ workspace: object, canonical: string, key: string, selection: object|null }>}
+   */
+  async function bindingForWorkspace(workspace) {
+    const directory = workspaceDirectory(workspace)
+    const canonical = directory ?? ''
+    const key = bindingKey(workspace, canonical)
+    const map = await ensureLoaded()
+    let record = map.get(key)
+    if (record === undefined && canonical !== '') record = map.get(`path:${canonical}`)
+    const selection = record === undefined ? null : normalizeSelection(record)
+    const recordFile = record !== undefined ? recordPath(record) : null
+    return { workspace, canonical: canonical !== '' ? canonical : recordFile ?? '', key, selection }
+  }
+
+  /**
+   * 未注册到工作区的目录按路径保存的绑定（历史兼容）。
+   * @param {string} requested - 绝对目录路径。
+   * @returns {Promise<{ workspace: undefined, canonical: string, key: string, selection: object|null }>}
+   */
+  async function bindingForDirectory(requested) {
+    const canonical = resolvePath(requested)
+    const key = `path:${canonical}`
+    const map = await ensureLoaded()
+    const record = map.get(key)
+    const selection = record === undefined ? null : normalizeSelection(record)
+    return { workspace: undefined, canonical, key, selection }
+  }
+
+  /**
+   * 等待工作区归属的新会话。0.4 的 `session.create` 先 await 会话创建
+   * （含 `agent/created`），随后才 `workspace.attachSession(sessionId)`；
+   * 归属由工作区记录写入后的 `domain/changed` 通知带到这里。
+   * @type {Map<string, { agent: object, source: string|undefined, timer: ReturnType<typeof setTimeout>|undefined }>}
+   */
+  const pendingSessions = new Map()
+
+  /** 移除一个待定会话并清掉它的兜底计时器。 */
+  function clearPendingSession(sessionId) {
+    const pending = pendingSessions.get(sessionId)
+    if (pending === undefined) return
+    if (pending.timer !== undefined) clearTimeout(pending.timer)
+    pendingSessions.delete(sessionId)
+  }
+
+  /** 登记一个等待归属的新会话；15 秒内未归属则丢弃。 */
+  function rememberPendingSession(agent, source) {
+    const sessionId = sessionIdOf(agent?.session)
+    if (sessionId === '') return
+    clearPendingSession(sessionId)
+    const pending = { agent, source, timer: undefined }
+    const timer = setTimeout(() => {
+      if (pendingSessions.get(sessionId) === pending) pendingSessions.delete(sessionId)
+    }, 15000)
+    if (typeof timer?.unref === 'function') timer.unref()
+    pending.timer = timer
+    pendingSessions.set(sessionId, pending)
+  }
+
+  /** 从内存绑定表同步读取某工作区的选择（调用前须已加载）。 */
+  function selectionForWorkspace(workspace) {
+    if (bindings === null || workspace === undefined || workspace === null) return null
+    const directory = workspaceDirectory(workspace)
+    const canonical = directory ?? ''
+    const key = bindingKey(workspace, canonical)
+    let record = bindings.get(key)
+    if (record === undefined && canonical !== '') record = bindings.get(`path:${canonical}`)
+    return record === undefined ? null : normalizeSelection(record)
+  }
+
+  /** 把工作区默认值套用到仍符合条件的待定会话。 */
+  function applyPendingSession(pending, workspace) {
+    const agent = pending?.agent
+    if (agent === undefined || agent === null) return 0
+    if (!shouldApplyOnCreate(agent, pending.source)) return 0
+    const selection = selectionForWorkspace(workspace)
+    if (selection === null) return 0
+    const model = agent?.model
+    if (model === undefined || typeof model?.select !== 'function') return 0
+    model.select(selection)
+    return 1
+  }
+
+  /**
+   * `domain/changed` 钩子：工作区记录写入后，检查刚通过 attachSession
+   * 加入某个工作区的待定会话，并在第一次请求前套用该工作区的默认值。
+   * @param {{domain?: string, table?: string, operation?: string, key?: string, value?: unknown}} change - 存储域变更。
+   */
+  function handleDomainChanged(change) {
+    try {
+      if (pendingSessions.size === 0) return
+      if (change?.domain !== 'workspace' || change?.table !== 'workspaces' || change?.operation !== 'put') return
+      const record = change.value
+      const sessionIds = Array.isArray(record?.sessionIds) ? record.sessionIds : []
+      if (sessionIds.length === 0) return
+      for (const sessionId of sessionIds) {
+        const pending = pendingSessions.get(sessionId)
+        if (pending === undefined) continue
+        clearPendingSession(sessionId)
+        const workspace = resolveWorkspaceById(change.key)
+        applyPendingSession(pending, workspace)
+      }
+    } catch (error) {
+      report('domain-changed', error)
+    }
+  }
+
+  /**
    * 解析一次查询对应的绑定上下文：工作区、规范化路径、绑定键与当前选择。
    * @param {string} requested - 调用方给出的绝对路径。
    * @returns {Promise<{ workspace: object|undefined, canonical: string, key: string, selection: object|null }>}
    */
   async function bindingForPath(requested) {
     const workspace = await resolveWorkspace(requested)
-    const canonical = workspace?.path ?? resolvePath(requested)
-    const key = bindingKey(workspace, canonical)
-    const map = await ensureLoaded()
-    let record = map.get(key)
-    if (record === undefined) record = map.get(`path:${canonical}`)
-    const selection = record === undefined ? null : normalizeSelection(record)
-    return { workspace, canonical, key, selection }
+    if (workspace !== undefined) return await bindingForWorkspace(workspace)
+    return await bindingForDirectory(requested)
   }
 
   /** 部署级默认选择（新会话在没有任何选择时实际会用的模型）。 */
@@ -644,11 +853,18 @@ function createRuntime(ctx, config) {
     for (const agent of registry.list()) {
       try {
         const session = agent?.session
-        const cwd = session?.header?.cwd
-        if (typeof cwd !== 'string' || cwd === '') continue
-        const workspace = await resolveWorkspace(cwd)
-        const canonical = workspace?.path ?? cwd
-        if (bindingKey(workspace, canonical) !== key) continue
+        const workspace = await workspaceForSession(session)
+        let agentKey
+        if (workspace !== undefined) {
+          agentKey = bindingKey(workspace, workspaceDirectory(workspace) ?? '')
+        } else {
+          // 0.4+ 不属于任何工作区的会话不跟随工作区默认值。
+          if (hasSessionOwnership()) continue
+          const cwd = session?.header?.cwd
+          if (typeof cwd !== 'string' || cwd === '') continue
+          agentKey = `path:${resolvePath(cwd)}`
+        }
+        if (agentKey !== key) continue
         const eligible = mode === 'create' ? shouldApplyOnCreate(agent) : shouldRetargetLiveSession(agent)
         if (!eligible) continue
         const model = agent.model
@@ -672,9 +888,22 @@ function createRuntime(ctx, config) {
       const agent = payload?.agent
       if (agent === undefined || agent === null) return
       if (!shouldApplyOnCreate(agent, payload?.source)) return
-      const cwd = agent.session?.header?.cwd
-      if (typeof cwd !== 'string' || cwd === '') return
-      const binding = await bindingForPath(cwd)
+      const workspace = await workspaceForSession(agent.session)
+      let binding
+      if (workspace !== undefined) {
+        binding = await bindingForWorkspace(workspace)
+      } else {
+        // 0.4+ 新建会话先触发 agent/created，随后才 attachSession 到工作区；
+        // 归属出现时由 domain/changed 套用默认值，这里先登记待定会话。
+        if (hasSessionOwnership()) {
+          await ensureLoaded()
+          rememberPendingSession(agent, payload?.source)
+          return
+        }
+        const cwd = agent.session?.header?.cwd
+        if (typeof cwd !== 'string' || cwd === '') return
+        binding = await bindingForPath(cwd)
+      }
       if (binding.selection === null) return
       const selection = binding.selection
       const model = agent.model
@@ -694,13 +923,26 @@ function createRuntime(ctx, config) {
    */
   async function handleSessionEvent(session, event) {
     try {
+      if (event?.type === 'turn/start') {
+        // 未归属就开轮的会话已经不再是“新空白会话”，不再等待挂接。
+        clearPendingSession(sessionIdOf(session))
+        return
+      }
       if (event?.type !== 'model/selection') return
       if (!isOrdinaryTopLevelSession(session)) return
       const selection = normalizeSelection(event.data)
       if (selection === null) return
-      const cwd = session?.header?.cwd
-      if (typeof cwd !== 'string' || cwd === '') return
-      const binding = await bindingForPath(cwd)
+      const workspace = await workspaceForSession(session)
+      let binding
+      if (workspace !== undefined) {
+        binding = await bindingForWorkspace(workspace)
+      } else {
+        // 0.4+ 只把工作区成员的选择回写到该工作区；未归属会话不写入。
+        if (hasSessionOwnership()) return
+        const cwd = session?.header?.cwd
+        if (typeof cwd !== 'string' || cwd === '') return
+        binding = await bindingForPath(cwd)
+      }
       if (sameSelection(binding.selection, selection)) return
       await mutateBinding(binding.key, binding.canonical, selection)
     } catch (error) {
@@ -708,10 +950,18 @@ function createRuntime(ctx, config) {
     }
   }
 
+  /** `agent/disposed` 钩子：会话离开时忘掉它的待定状态。 */
+  function handleAgentDisposed(payload) {
+    const sessionId = sessionIdOf(payload?.agent?.session)
+    if (sessionId !== '') clearPendingSession(sessionId)
+  }
+
   /** 注册会话创建与模型切换钩子。 */
   function installHooks() {
     const disposers = [
       ctx.on('agent/created', (payload) => handleAgentCreated(payload)),
+      ctx.on('agent/disposed', (payload) => handleAgentDisposed(payload)),
+      ctx.on('domain/changed', (change) => handleDomainChanged(change)),
       ctx.on('session/event', (session, event) => handleSessionEvent(session, event)),
     ]
     return () => {
@@ -785,12 +1035,22 @@ function createRuntime(ctx, config) {
    */
   async function handleStateRequest(request) {
     const url = new URL(request.url)
-    const requested = url.searchParams.get('path') ?? ''
-    const path = requested.trim()
-    if (path === '' || !isAbsolute(path)) {
-      return errorResponse(400, 'invalid-path', 'path must be an absolute directory path')
+    const requestedId = (url.searchParams.get('workspaceId') ?? '').trim()
+    const requested = (url.searchParams.get('path') ?? '').trim()
+    let binding
+    if (requestedId !== '') {
+      const workspace = await resolveWorkspaceById(requestedId)
+      if (workspace === undefined) {
+        return errorResponse(404, 'workspace-not-found', `workspace ${requestedId} is not registered`)
+      }
+      binding = await bindingForWorkspace(workspace)
+      if (binding.canonical === '' && requested !== '' && isAbsolute(requested)) binding.canonical = requested
+    } else {
+      if (requested === '' || !isAbsolute(requested)) {
+        return errorResponse(400, 'invalid-path', 'workspaceId or an absolute directory path is required')
+      }
+      binding = await bindingForPath(requested)
     }
-    const binding = await bindingForPath(path)
     const defaults = globalDefaultSelection()
     return jsonResponse({
       ok: true,
@@ -799,9 +1059,10 @@ function createRuntime(ctx, config) {
           ? null
           : {
               id: String(binding.workspace.id ?? ''),
-              path: String(binding.workspace.path ?? binding.canonical),
+              path: binding.canonical,
               title: String(binding.workspace.title ?? ''),
             },
+      workspaceId: binding.workspace === undefined ? null : String(binding.workspace.id ?? ''),
       path: binding.canonical,
       binding: binding.selection,
       bindingName: await selectionDisplayName(binding.selection),
@@ -857,11 +1118,22 @@ function createRuntime(ctx, config) {
   async function handleBindingRequest(request) {
     const body = await readJsonBody(request)
     if (body === null) return errorResponse(400, 'invalid-body', 'request body must be a JSON object')
+    const requestedId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : ''
     const requested = typeof body.path === 'string' ? body.path.trim() : ''
-    if (requested === '' || !isAbsolute(requested)) {
-      return errorResponse(400, 'invalid-path', 'path must be an absolute directory path')
+    let binding
+    if (requestedId !== '') {
+      const workspace = await resolveWorkspaceById(requestedId)
+      if (workspace === undefined) {
+        return errorResponse(404, 'workspace-not-found', `workspace ${requestedId} is not registered`)
+      }
+      binding = await bindingForWorkspace(workspace)
+      if (binding.canonical === '' && requested !== '' && isAbsolute(requested)) binding.canonical = requested
+    } else {
+      if (requested === '' || !isAbsolute(requested)) {
+        return errorResponse(400, 'invalid-path', 'workspaceId or an absolute directory path is required')
+      }
+      binding = await bindingForPath(requested)
     }
-    const binding = await bindingForPath(requested)
     let selection = null
     if (body.selection !== null && body.selection !== undefined) {
       const verdict = await validateSelection(body.selection)
@@ -892,6 +1164,7 @@ function createRuntime(ctx, config) {
     installHooks,
     handleAgentCreated,
     handleSessionEvent,
+    handleDomainChanged,
     writeDirectoryMarker,
   }
 }
